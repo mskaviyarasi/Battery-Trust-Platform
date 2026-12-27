@@ -1,0 +1,70 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Battery Trust Platform</title>
+<style>
+:root{color-scheme:light dark;--a:#0b7068}
+body{font:16px/1.5 system-ui,sans-serif;max-width:760px;margin:auto;padding:24px}
+form{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px}
+input{display:block;width:100%;box-sizing:border-box;padding:8px;font:inherit}
+button{padding:10px;background:var(--a);color:#fff;border:0;border-radius:6px;font:inherit;cursor:pointer}
+#out{border-left:5px solid var(--a);padding:4px 16px;margin:24px 0;white-space:pre-line}
+.t{overflow-x:auto}table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:6px;border-bottom:1px solid #8886}
+</style></head><body>
+<h1>Battery health check</h1>
+<p>Upload one full discharge test from your battery management system (BMS).</p>
+<form id="f">
+<label>Battery ID<input name="battery_id" required></label>
+<label>Rated capacity (Ah)<input name="rated_ah" type="number" step="any" min="0" required></label>
+<label>Full pack voltage (V)<input name="full_v" type="number" step="any" min="0" required></label>
+<label>Cutoff pack voltage (V)<input name="cutoff_v" type="number" step="any" min="0" required></label>
+<label>Test data (CSV)<input id="file" type="file" accept=".csv" required></label>
+<button>Analyse battery</button>
+</form>
+<div id="out" aria-live="polite">No result yet.</div>
+<h2>Past tests</h2><div class="t"><table><thead><tr><th>Battery<th>Date (UTC)<th>Health<th>Advice</tr></thead><tbody id="rows"></tbody></table></div>
+<script>
+const $=i=>document.getElementById(i);
+const health=r=>r.soh_percent==null?'Inconclusive':r.soh_percent+'%';
+function analyse(text,rated,full,cut){
+  const COLS=['time_s','voltage_v','current_a','temp_c'];
+  if(![rated,full,cut].every(x=>Number.isFinite(x)&&x>0)||full<=cut) throw Error('Enter positive ratings, with full voltage above cutoff voltage.');
+  const L=text.replace(/^\uFEFF/,'').split(/\r?\n/).filter(l=>l.trim()).map(l=>l.split(',').map(v=>v.trim().replace(/^"|"$/g,'')));
+  const at=COLS.map(c=>(L[0]||[]).indexOf(c));
+  if(at.includes(-1)) throw Error('CSV needs these columns: '+COLS.join(', '));
+  const rows=L.slice(1).map(l=>at.map(i=>l[i]?Number(l[i]):NaN));
+  if(rows.length<10||!rows.flat().every(Number.isFinite)) throw Error('Need at least 10 rows of valid numbers.');
+  let ah=0,wh=0,peak=-Infinity;
+  rows.forEach((b,i)=>{peak=Math.max(peak,b[3]);if(!i)return;const a=rows[i-1],dt=b[0]-a[0];
+    if(!(dt>0&&dt<=60)) throw Error('Time must increase, with gaps of 60 seconds or less.');
+    ah+=(a[2]+b[2])/2*dt/3600;wh+=(a[1]*a[2]+b[1]*b[2])/2*dt/3600});
+  const problems=[],soh=ah/rated*100;
+  if(rows.some(r=>r[2]<-0.5)) problems.push('The data includes charging. Upload one discharge only.');
+  if(rows[0][1]<full*0.98) problems.push('The test did not start from a full battery.');
+  if(rows.at(-1)[1]>cut*1.02) problems.push('The test stopped before the cutoff voltage.');
+  if(!(soh>0&&soh<=115)) problems.push('Measured capacity is implausible. Check the rating and current sensor.');
+  const r={capacity_ah:+ah.toFixed(2),energy_kwh:+(wh/1000).toFixed(2),peak_temp_c:+peak.toFixed(1),samples:rows.length,problems,soh_percent:null,advice:'No result: repeat the test.'};
+  if(!problems.length){r.soh_percent=+soh.toFixed(1);r.advice=soh>=80?'Keep in vehicle use':soh>=60?'Candidate for second-life storage':'Send for recycling'}
+  if(peak>60) r.advice='Stop use and have a technician inspect it (over 60 °C)';
+  return r;
+}
+const load=()=>{try{return JSON.parse(localStorage.getItem('tests'))||[]}catch{return []}};
+function history(){
+  $('rows').replaceChildren(...load().map(r=>{const tr=document.createElement('tr');
+    [r.battery_id,r.created,health(r),r.advice].forEach(v=>tr.insertCell().textContent=v);return tr}));
+}
+$('f').onsubmit=async e=>{
+  e.preventDefault();
+  try{
+    const d=Object.fromEntries(new FormData(e.target));
+    const text=await $('file').files[0].text();
+    const r=analyse(text,+d.rated_ah,+d.full_v,+d.cutoff_v);
+    $('out').textContent=`State of health: ${health(r)}
+${r.advice}
+Measured capacity: ${r.capacity_ah} Ah, ${r.energy_kwh} kWh
+Peak temperature: ${r.peak_temp_c} °C (${r.samples} samples)
+${r.problems.join('\n')}`;
+    try{localStorage.setItem('tests',JSON.stringify([{battery_id:d.battery_id,created:new Date().toISOString().slice(0,19).replace('T',' '),...r},...load()].slice(0,50)))}catch{}
+    history();
+  }catch(err){$('out').textContent=err.message}
+};
+history();
+</script></body></html>
